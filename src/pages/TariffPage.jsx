@@ -1,4 +1,4 @@
-import { Check, ChevronDown, Clock, Coins, CreditCard, RefreshCw, Send, Sparkles, XCircle } from 'lucide-react';
+import { Check, Clock, Coins, CreditCard, Percent, RefreshCw, Send, Sparkles, XCircle } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { api, ApiError } from '../api/client.js';
@@ -19,50 +19,6 @@ import {
 const MONTH_PRESETS = [1, 3, 6, 12];
 const BONUS_MAX_SHARE = 0.5;
 const TARIFF_INVOICE_MODAL_ID = 'tariff-invoice-modal';
-
-function currentFeaturePriceMap(currentTariff) {
-  const features = Array.isArray(currentTariff?.features) ? currentTariff.features : [];
-  const prices = new Map();
-  features.forEach((feature) => {
-    const id = Number(feature?.feature_id);
-    if (!Number.isFinite(id)) return;
-    prices.set(id, Number(feature.price) || 0);
-  });
-  return prices;
-}
-
-function paidFeaturesFrom(features, currentTariff) {
-  const currentPrices = currentFeaturePriceMap(currentTariff);
-  return (Array.isArray(features) ? features : [])
-    .filter((feature) => Number(feature?.price) > 0)
-    .map((feature) => {
-      const featureId = Number(feature.feature_id);
-      const owned = currentPrices.has(featureId);
-      return {
-        feature_id: featureId,
-        feature_name: feature.feature_name || '',
-        price: owned ? currentPrices.get(featureId) : Number(feature.price) || 0,
-        owned,
-      };
-    });
-}
-
-function selectedFeaturesPayload(paidFeatures, selectedFeatureIds) {
-  return paidFeatures
-    .filter((feature) => selectedFeatureIds.has(feature.feature_id))
-    .map((feature) => ({
-      feature_id: feature.feature_id,
-      price: feature.price,
-    }));
-}
-
-function featuresCostFor(paidFeatures, selectedFeatureIds, months) {
-  const monthCount = Math.max(1, Number(months) || 1);
-  const monthly = paidFeatures
-    .filter((feature) => selectedFeatureIds.has(feature.feature_id))
-    .reduce((sum, feature) => sum + Number(feature.price || 0), 0);
-  return monthly * monthCount;
-}
 
 function queryParam(search, key) {
   return new URLSearchParams(search).get(key)?.trim() || '';
@@ -149,7 +105,12 @@ function shopLabel(shop) {
   return shop.shop_name || shop.name || shop.phone || '';
 }
 
-function enrichCurrentTariff(currentTariff, tariffs) {
+// The page treats the last queued period as the shop's current tariff: that is what
+// new months are added after. Without periods it is the tariff from shops_tariffs.
+function enrichCurrentTariff(currentTariff, tariffs, timeline) {
+  const last = timeline[timeline.length - 1];
+  const lastTariff = last && tariffs.find((item) => String(item.tariff_id) === String(last.tariff_id));
+  if (lastTariff) return { ...lastTariff, valid_until: last.last_day, is_active: true };
   if (!currentTariff) return null;
   const tariff = tariffs.find((item) => String(item.tariff_id) === String(currentTariff.tariff_id));
   return { ...tariff, ...currentTariff, promos: tariff?.promos || currentTariff.promos || [] };
@@ -334,6 +295,166 @@ function PendingInvoiceCard({ invoice, isCancelling, onCancel, t }) {
   );
 }
 
+function TariffTimeline({ timeline, t }) {
+  return (
+    <div className="card tariff-timeline mb-6">
+      <div className="card-title mb-4">{t('tariffYourTime')}</div>
+      {timeline.length ? (
+        <ul className="tariff-timeline-list">
+          {timeline.map((item) => (
+            <li key={`${item.tariff_id}-${item.starts_on}`}>
+              <strong>
+                {t('tariffTimelineItem', {
+                  name: item.tariff_name,
+                  days: item.remaining_days,
+                  date: fmtDate(item.last_day),
+                })}
+              </strong>{' '}
+              <span className="color-muted">
+                {item.is_running ? t('tariffTimelineRunning') : t('tariffTimelineQueued')}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="color-muted">{t('tariffTimelineEmpty')}</p>
+      )}
+    </div>
+  );
+}
+
+function ConversionList({ conversions, targetName, t }) {
+  const rows = (conversions || []).filter((item) => item.from_days > 0);
+  if (!rows.length) return null;
+  return (
+    <ul className="tariff-timeline-list">
+      {rows.map((item) => (
+        <li key={item.from_tariff_id}>
+          {t('tariffConversionRow', {
+            from: item.from_tariff_name,
+            fromDays: item.from_days,
+            toDays: item.to_days,
+            to: targetName,
+          })}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function UpgradePanel({
+  status, preview, targetName, currentName, currentValidUntil, isLower, hasPending,
+  isSwitching, onSwitch, t,
+}) {
+  if (isLower) {
+    return (
+      <div className="tariff-payment-summary">
+        <strong>{t('tariffUpgradeTitle', { tariff: targetName })}</strong>
+        <p>{t('tariffUpgradeDowngrade', { current: currentName, date: fmtDate(currentValidUntil) })}</p>
+      </div>
+    );
+  }
+  if (status === 'loading' && !preview) {
+    return <p className="tariff-payment-hint">{t('tariffPreviewLoading')}</p>;
+  }
+  if (status === 'error' || !preview) {
+    return <p className="tariff-payment-hint color-red">{t('tariffPreviewError')}</p>;
+  }
+
+  const rows = (preview.conversions || []).filter((item) => item.from_days > 0);
+  const canSwitch = preview.kind === 'upgrade' && preview.converted_days > 0;
+
+  return (
+    <div className="tariff-payment-summary">
+      <strong>{t('tariffUpgradeTitle', { tariff: targetName })}</strong>
+      {canSwitch ? (
+        <>
+          <p>{t('tariffUpgradeIntro', { tariff: targetName })}</p>
+          <ul className="tariff-timeline-list">
+            {rows.map((item) => (
+              <li key={item.from_tariff_id}>
+                {t('tariffUpgradeRow', {
+                  from: item.from_tariff_name,
+                  fromDays: item.from_days,
+                  value: fmt(item.from_value),
+                  to: targetName,
+                  price: fmt(preview.to_price),
+                  toDays: item.to_days,
+                })}
+              </li>
+            ))}
+          </ul>
+          <strong>{t('tariffUpgradeResult')}</strong>
+          <ul className="tariff-timeline-list">
+            {preview.timeline_after.map((item) => (
+              <li key={`${item.tariff_id}-${item.starts_on}`}>
+                {t('tariffTimelineItem', {
+                  name: item.tariff_name,
+                  days: item.remaining_days,
+                  date: fmtDate(item.last_day),
+                })}
+              </li>
+            ))}
+          </ul>
+          <p>{t('tariffSwitchText')}</p>
+          {hasPending ? <p className="color-muted">{t('tariffSwitchBlockedPending')}</p> : null}
+          <button
+            className="btn btn-primary btn-full"
+            type="button"
+            disabled={isSwitching || hasPending}
+            onClick={onSwitch}
+          >
+            {isSwitching ? t('tariffSwitching') : t('tariffSwitchButton', { tariff: targetName })}
+          </button>
+        </>
+      ) : (
+        <p>{t('tariffUpgradeNothing')}</p>
+      )}
+    </div>
+  );
+}
+
+function PreviewSummary({ preview, status, targetName, t }) {
+  if (status === 'loading' && !preview) {
+    return <p className="tariff-payment-hint">{t('tariffPreviewLoading')}</p>;
+  }
+  if (status === 'error') {
+    return <p className="tariff-payment-hint color-red">{t('tariffPreviewError')}</p>;
+  }
+  if (!preview) return null;
+
+  const kindText = {
+    new: t('tariffKindNew'),
+    extend: t('tariffKindExtend'),
+    upgrade: t('tariffKindUpgrade', { tariff: targetName }),
+    downgrade: t('tariffKindDowngrade', { tariff: targetName }),
+  }[preview.kind];
+
+  return (
+    <div className="tariff-payment-summary">
+      {kindText ? <p>{kindText}</p> : null}
+      {preview.kind === 'upgrade' ? (
+        <ConversionList conversions={preview.conversions} targetName={targetName} t={t} />
+      ) : null}
+      <strong>{t('tariffResultTitle')}</strong>
+      <ul className="tariff-timeline-list">
+        {preview.timeline_after.map((item) => (
+          <li key={`${item.tariff_id}-${item.starts_on}`}>
+            {t('tariffTimelineItem', {
+              name: item.tariff_name,
+              days: item.remaining_days,
+              date: fmtDate(item.last_day),
+            })}
+          </li>
+        ))}
+      </ul>
+      {preview.timeline_after.length > 1 && preview.valid_until_after ? (
+        <p>{t('tariffResultUntil', { date: fmtDate(preview.valid_until_after) })}</p>
+      ) : null}
+    </div>
+  );
+}
+
 export function TariffPage() {
   const auth = useAuth();
   const toast = useToast();
@@ -374,9 +495,6 @@ export function TariffPage() {
   const [tariffError, setTariffError] = useState('');
   const [tariffs, setTariffs] = useState([]);
   const [currentTariff, setCurrentTariff] = useState(null);
-  const [paidFeatures, setPaidFeatures] = useState([]);
-  const [selectedFeatureIds, setSelectedFeatureIds] = useState(() => new Set());
-  const [featuresOpen, setFeaturesOpen] = useState(false);
   const [selectedTariffId, setSelectedTariffId] = useState('');
   const [phoneDigits, setPhoneDigits] = useState(() => normalizePhoneDigits(readLastPhoneUsed() || '7'));
   const [months, setMonths] = useState(1);
@@ -390,6 +508,12 @@ export function TariffPage() {
   const [bonusStatus, setBonusStatus] = useState('idle');
   const [useBonuses, setUseBonuses] = useState(false);
   const [kaspiClientNotFound, setKaspiClientNotFound] = useState(false);
+  const [timeline, setTimeline] = useState([]);
+  const [preview, setPreview] = useState(null);
+  const [previewStatus, setPreviewStatus] = useState('idle');
+  const [switchPreview, setSwitchPreview] = useState(null);
+  const [switchStatus, setSwitchStatus] = useState('idle');
+  const [isSwitching, setIsSwitching] = useState(false);
 
   const selectedShop = useMemo(
     () => shops.find((shop) => String(shop.shop_id) === String(selectedShopId)) || null,
@@ -402,18 +526,7 @@ export function TariffPage() {
     return currentTariff && String(currentTariff.tariff_id) === String(selectedTariffId) ? currentTariff : null;
   }, [currentTariff, selectedTariffId, tariffs]);
   const payment = useMemo(() => paymentFor(selectedTariff, months), [months, selectedTariff]);
-  const featuresCost = useMemo(
-    () => featuresCostFor(paidFeatures, selectedFeatureIds, months),
-    [months, paidFeatures, selectedFeatureIds],
-  );
-  const selectedFeatures = useMemo(
-    () => selectedFeaturesPayload(paidFeatures, selectedFeatureIds),
-    [paidFeatures, selectedFeatureIds],
-  );
-  const amountTotal = useMemo(
-    () => Math.max(0, payment.total + featuresCost),
-    [featuresCost, payment.total],
-  );
+  const amountTotal = payment.total;
   const bonusesToApply = useMemo(
     () => appliedBonuses(amountTotal, bonusBalance, useBonuses),
     [amountTotal, bonusBalance, useBonuses],
@@ -425,7 +538,21 @@ export function TariffPage() {
   const canUseBonuses = bonusBalance > 0 && amountTotal > 0 && maxBonusesForAmount(amountTotal) > 0;
   const remotePayFormPhone = useMemo(() => formatPhoneDigits(phoneDigits), [phoneDigits]);
   const canSubmit = Boolean(selectedShopId && selectedTariff && phoneIsComplete(phoneDigits) && amountTotal > 0);
-  const showTariffSelection = !isTokenMode && !currentTariff;
+  const showTariffSelection = !isTokenMode;
+  // Any tariff other than the current one (see enrichCurrentTariff) gets the upgrade-only panel
+  // (no months, no payment). A shop that is expired or has no paid time left has
+  // nothing to convert, so it picks any tariff and buys normally.
+  const switchMode = Boolean(
+    tariffStatus === 'ready'
+      && currentTariff
+      && currentTariff.is_active !== false
+      && timeline.length > 0
+      && selectedTariff
+      && String(currentTariff.tariff_id) !== String(selectedTariff.tariff_id),
+  );
+  const switchIsLower = Boolean(
+    switchMode && Number(selectedTariff.tier_rank) <= Number(currentTariff.tier_rank),
+  );
 
   useEffect(() => {
     if (!hasAccess) return undefined;
@@ -486,29 +613,22 @@ export function TariffPage() {
     setTariffError('');
     setTariffs([]);
     setCurrentTariff(null);
-    setPaidFeatures([]);
-    setSelectedFeatureIds(new Set());
-    setFeaturesOpen(false);
     setSelectedTariffId('');
+    setTimeline([]);
+    setPreview(null);
+    setSwitchPreview(null);
 
     api.tariff
       .getAvailable(selectedShopId, accessOptions)
       .then((data) => {
         if (!active) return;
         const available = Array.isArray(data?.tariffs) ? data.tariffs : [];
-        const current = enrichCurrentTariff(data?.current_tariff, available);
+        const nextTimeline = Array.isArray(data?.timeline) ? data.timeline : [];
+        const current = enrichCurrentTariff(data?.current_tariff, available, nextTimeline);
         const defaultTariff = current || available[0] || null;
-        const nextPaidFeatures = paidFeaturesFrom(data?.features, current);
-        const preselected = new Set(
-          nextPaidFeatures
-            .filter((feature) => feature.owned)
-            .map((feature) => feature.feature_id),
-        );
-
         setTariffs(available);
         setCurrentTariff(current);
-        setPaidFeatures(nextPaidFeatures);
-        setSelectedFeatureIds(preselected);
+        setTimeline(nextTimeline);
         setSelectedTariffId(defaultTariff ? String(defaultTariff.tariff_id) : '');
         setTariffStatus('ready');
       })
@@ -579,6 +699,62 @@ export function TariffPage() {
     };
   }, [accessOptions, hasAccess, reloadTick, selectedShopId]);
 
+  // What a switch to the selected tariff does right now (months = 0).
+  useEffect(() => {
+    if (!switchMode || switchIsLower || !hasAccess || !selectedShopId || !selectedTariffId) {
+      setSwitchPreview(null);
+      setSwitchStatus('idle');
+      return undefined;
+    }
+
+    let active = true;
+    setSwitchPreview(null);
+    setSwitchStatus('loading');
+    api.tariff
+      .preview(selectedShopId, selectedTariffId, 0, accessOptions)
+      .then((data) => {
+        if (!active) return;
+        setSwitchPreview(data);
+        setSwitchStatus('ready');
+      })
+      .catch(() => {
+        if (!active) return;
+        setSwitchPreview(null);
+        setSwitchStatus('error');
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [accessOptions, hasAccess, reloadTick, selectedShopId, selectedTariffId, switchIsLower, switchMode]);
+
+  // What paying for the chosen months does: price, conversion and resulting time.
+  useEffect(() => {
+    if (switchMode || !hasAccess || !selectedShopId || !selectedTariffId || tariffStatus !== 'ready') return undefined;
+
+    let active = true;
+    setPreviewStatus('loading');
+    const timer = window.setTimeout(() => {
+      api.tariff
+        .preview(selectedShopId, selectedTariffId, months, accessOptions)
+        .then((data) => {
+          if (!active) return;
+          setPreview(data);
+          setPreviewStatus('ready');
+        })
+        .catch(() => {
+          if (!active) return;
+          setPreview(null);
+          setPreviewStatus('error');
+        });
+    }, 250);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [accessOptions, hasAccess, months, selectedShopId, selectedTariffId, switchMode, tariffStatus]);
+
   useEffect(() => {
     setKaspiClientNotFound(false);
   }, [phoneDigits]);
@@ -610,15 +786,6 @@ export function TariffPage() {
   const changeShop = (shopId) => {
     setSelectedShopId(shopId);
     if (!urlToken) selectAuthShop(shopId);
-  };
-
-  const toggleFeature = (featureId) => {
-    setSelectedFeatureIds((current) => {
-      const next = new Set(current);
-      if (next.has(featureId)) next.delete(featureId);
-      else next.add(featureId);
-      return next;
-    });
   };
 
   const placePhoneCaret = (index) => {
@@ -814,7 +981,6 @@ export function TariffPage() {
         shop_id: String(selectedShopId),
         tariff_id: Number(selectedTariff.tariff_id),
         months: Number(months),
-        features: selectedFeatures,
       };
       const { idempotencyKey } = prepareRemotePayIdempotency(selectedShopId, paymentRequest);
       const result = await api.tariff.remotePayRequest(paymentRequest, {
@@ -877,6 +1043,63 @@ export function TariffPage() {
         >
           {t('remotePaySubmit')}
         </button>
+      ),
+    });
+  };
+
+  const switchTariff = async () => {
+    if (!selectedShopId || !selectedTariff || !switchPreview) return;
+
+    modal.closeAll();
+    setIsSwitching(true);
+    try {
+      await api.tariff.upgrade(
+        {
+          shop_id: String(selectedShopId),
+          tariff_id: Number(selectedTariff.tariff_id),
+          expected_converted_days: Number(switchPreview.converted_days),
+        },
+        accessOptions,
+      );
+      toast.success(t('tariffSwitchSuccess'));
+      setReloadTick((value) => value + 1);
+    } catch (error) {
+      toast.error(
+        t('tariffSwitchErrorWithMessage', { message: errorMessage(error, t('tariffLoadError')) }),
+      );
+      setReloadTick((value) => value + 1);
+    } finally {
+      setIsSwitching(false);
+    }
+  };
+
+  const confirmSwitchTariff = () => {
+    if (pendingInvoice) {
+      showPendingInvoiceBlockedDialog(pendingInvoice);
+      return;
+    }
+    modal.open({
+      id: TARIFF_INVOICE_MODAL_ID,
+      title: t('tariffSwitchConfirmTitle', { tariff: selectedTariff?.tariff_name || '' }),
+      body: (
+        <>
+          <p className="color-muted">{t('tariffSwitchConfirmText')}</p>
+          <ConversionList
+            conversions={switchPreview?.conversions}
+            targetName={selectedTariff?.tariff_name || ''}
+            t={t}
+          />
+        </>
+      ),
+      footer: (
+        <>
+          <button className="btn btn-ghost" type="button" onClick={modal.closeAll}>
+            {t('cancel')}
+          </button>
+          <button className="btn btn-primary" type="button" onClick={switchTariff}>
+            {t('tariffSwitchButton', { tariff: selectedTariff?.tariff_name || '' })}
+          </button>
+        </>
       ),
     });
   };
@@ -996,13 +1219,17 @@ export function TariffPage() {
           {tariffStatus === 'ready' && currentTariff ? (
             <div className="card current-tariff-card mb-6">
               <div>
-                <span className="badge badge-success">{t('currentTariff')}</span>
+                <span className={`badge ${currentTariff.is_active === false ? 'badge-warning' : 'badge-success'}`}>
+                  {currentTariff.is_active === false ? t('tariffExpiredBadge') : t('currentTariff')}
+                </span>
                 <h2>{currentTariff.tariff_name}</h2>
                 <p>{t('currentTariffValidUntil', { date: fmtDate(currentTariff.valid_until) })}</p>
               </div>
               <div className="current-tariff-price">{fmt(currentTariff.price)}</div>
             </div>
           ) : null}
+
+          {tariffStatus === 'ready' && !isTokenMode ? <TariffTimeline timeline={timeline} t={t} /> : null}
 
           {tariffStatus === 'ready' && showTariffSelection ? (
             tariffs.length ? (
@@ -1024,6 +1251,9 @@ export function TariffPage() {
                         {selected ? <Check size={20} /> : <CreditCard size={20} />}
                       </div>
                       <div className="tariff-price">{fmt(tariff.price)}</div>
+                      {currentTariff && String(currentTariff.tariff_id) === String(tariff.tariff_id) ? (
+                        <span className="badge badge-success">{t('tariffCurrentBadge')}</span>
+                      ) : null}
                       {Array.isArray(tariff.promos) && tariff.promos.length ? (
                         <div className="promo-list">
                           {tariff.promos.map((promo) => (
@@ -1067,7 +1297,7 @@ export function TariffPage() {
               <div className="card-subtitle">{selectedTariff ? selectedTariff.tariff_name : t('tariffSelectRequired')}</div>
             </div>
           </div>
-          <p className="tariff-payment-hint">{t('tariffPaymentHint')}</p>
+          {!switchMode ? <p className="tariff-payment-hint">{t('tariffPaymentHint')}</p> : null}
 
           {isTokenMode && invoiceStatus === 'loading' ? (
             <div className="tariff-inline-loading">
@@ -1086,6 +1316,45 @@ export function TariffPage() {
             />
           ) : null}
 
+          {isTokenMode && tariffStatus === 'ready' ? (
+            <>
+              <TariffTimeline timeline={timeline} t={t} />
+              {tariffs.length ? (
+                <div className="input-group">
+                  <label>{t('tariffChoose')}</label>
+                  <div className="month-presets">
+                    {tariffs.map((tariff) => (
+                      <button
+                        className={String(tariff.tariff_id) === String(selectedTariffId) ? 'active' : ''}
+                        key={tariff.tariff_id}
+                        type="button"
+                        onClick={() => setSelectedTariffId(String(tariff.tariff_id))}
+                      >
+                        {tariff.tariff_name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </>
+          ) : null}
+
+          {switchMode ? (
+            <UpgradePanel
+              status={switchStatus}
+              preview={switchPreview}
+              targetName={selectedTariff?.tariff_name || ''}
+              currentName={currentTariff?.tariff_name || ''}
+              currentValidUntil={currentTariff?.valid_until}
+              isLower={switchIsLower}
+              hasPending={Boolean(pendingInvoice)}
+              isSwitching={isSwitching}
+              onSwitch={confirmSwitchTariff}
+              t={t}
+            />
+          ) : null}
+
+          {!switchMode ? (
           <form className="tariff-pay-form" onSubmit={submit}>
             <div className="tariff-payment-summary">
               <div>
@@ -1093,58 +1362,17 @@ export function TariffPage() {
                 <strong>{selectedShopName}</strong>
               </div>
               <div>
-                <span>{currentTariff ? t('currentTariff') : t('navTariff')}</span>
+                <span>
+                  {currentTariff && String(currentTariff.tariff_id) === String(selectedTariffId)
+                    ? t('currentTariff')
+                    : t('navTariff')}
+                </span>
                 <strong>{selectedTariff?.tariff_name || t('tariffSelectRequired')}</strong>
               </div>
               {currentTariff?.valid_until ? (
                 <p>{t('currentTariffValidUntil', { date: fmtDate(currentTariff.valid_until) })}</p>
               ) : null}
             </div>
-
-            {paidFeatures.length ? (
-              <div className={`tariff-features ${featuresOpen ? 'open' : ''}`}>
-                <button
-                  className="tariff-features-toggle"
-                  type="button"
-                  aria-expanded={featuresOpen}
-                  onClick={() => setFeaturesOpen((value) => !value)}
-                >
-                  <span className="tariff-features-toggle-label">
-                    <ChevronDown size={16} className="tariff-features-chevron" />
-                    {t('tariffAdditionalFeatures')}
-                  </span>
-                  <strong>
-                    {selectedFeatures.length
-                      ? t('tariffAdditionalFeaturesSelected', { count: selectedFeatures.length })
-                      : t('tariffAdditionalFeaturesNone')}
-                  </strong>
-                </button>
-
-                {featuresOpen ? (
-                  <div className="tariff-features-list">
-                    {paidFeatures.map((feature) => {
-                      const checked = selectedFeatureIds.has(feature.feature_id);
-                      return (
-                        <label className="tariff-feature-row" key={feature.feature_id}>
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleFeature(feature.feature_id)}
-                          />
-                          <span className="tariff-feature-copy">
-                            <span className="tariff-feature-name">{feature.feature_name}</span>
-                            {feature.owned ? (
-                              <span className="tariff-feature-owned">{t('tariffFeatureOwned')}</span>
-                            ) : null}
-                          </span>
-                          <strong>{fmt(feature.price)}</strong>
-                        </label>
-                      );
-                    })}
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
 
             {isTokenMode && pageError ? (
               <div className="tariff-inline-warning">
@@ -1203,18 +1431,38 @@ export function TariffPage() {
                 <button type="button" onClick={() => setMonthValue(months + 1)}>+</button>
               </div>
               <div className="month-presets">
-                {MONTH_PRESETS.map((value) => (
-                  <button
-                    className={Number(months) === value ? 'active' : ''}
-                    key={value}
-                    type="button"
-                    onClick={() => setMonthValue(value)}
-                  >
-                    {t('monthsShort', { count: value })}
-                  </button>
-                ))}
+                {MONTH_PRESETS.map((value) => {
+                  const hasDiscount = paymentFor(selectedTariff, value).discount > 0;
+                  return (
+                    <button
+                      className={Number(months) === value ? 'active' : ''}
+                      key={value}
+                      type="button"
+                      onClick={() => setMonthValue(value)}
+                    >
+                      {t('monthsShort', { count: value })}
+                      {hasDiscount ? (
+                        <span
+                          className="month-preset-discount"
+                          role="img"
+                          aria-label={t('tariffDiscount')}
+                          title={t('tariffDiscount')}
+                        >
+                          <Percent size={10} strokeWidth={3} aria-hidden="true" />
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
               </div>
             </div>
+
+            <PreviewSummary
+              preview={preview}
+              status={previewStatus}
+              targetName={selectedTariff?.tariff_name || ''}
+              t={t}
+            />
 
             <div className="tariff-total">
               <div>
@@ -1227,12 +1475,6 @@ export function TariffPage() {
                   {payment.discount ? `-${fmt(payment.discount)}` : fmt(0)}
                 </strong>
               </div>
-              {paidFeatures.length ? (
-                <div>
-                  <span>{t('tariffAdditionalFeaturesCost')}</span>
-                  <strong>{fmt(featuresCost)}</strong>
-                </div>
-              ) : null}
               <div className="tariff-total-final">
                 <span>{t('amount')}</span>
                 <strong>{fmt(amountTotal)}</strong>
@@ -1307,6 +1549,7 @@ export function TariffPage() {
               {isSubmitting ? t('remotePaySending') : t('remotePaySubmit')}
             </button>
           </form>
+          ) : null}
         </aside>
       </div>
     </div>

@@ -265,6 +265,13 @@ export const api = {
       ),
     getBonusBalance: (shopId, opts) =>
       api.get('/api/web/tariff/bonus-balance', { shop_id: shopId }, { ...opts, shopScoped: false }),
+    preview: (shopId, tariffId, months, opts) =>
+      api.get(
+        '/api/web/tariff/preview',
+        { shop_id: shopId, tariff_id: tariffId, months },
+        { ...opts, shopScoped: false },
+      ),
+    upgrade: (data, opts) => api.post('/api/web/tariff/upgrade', data, { ...opts, shopScoped: false }),
     cancelInvoice: (data, opts = {}) => {
       const shopId = String(data?.shop_id ?? '').trim();
       const invoiceId = Number(data?.invoice_id);
